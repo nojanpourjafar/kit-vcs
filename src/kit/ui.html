@@ -104,6 +104,15 @@ main { display: grid; gap: 24px; align-content: start; min-width: 0; }
 .like { padding: 2px 0 6px 26px; border-left: 2px solid var(--line); margin-left: 12px; }
 .dupe-group { margin-top: 18px; } .dupe-group h2 { text-transform: none; letter-spacing: 0; }
 .tune-box select { font-size: 12px; padding: 1px 4px; margin: 0 4px; }
+.grid { display: grid; gap: 6px; margin-top: 12px; }
+.grid-row { display: grid; grid-template-columns: 52px 180px 1fr; gap: 8px; align-items: center; }
+.grid-label { font-size: 13px; font-weight: 600; }
+.grid-row select { font-size: 12px; min-width: 0; }
+.steps { display: grid; grid-template-columns: repeat(16, 1fr); gap: 3px; }
+.step { height: 26px; padding: 0; border-radius: 4px; background: var(--bg); }
+.step.beat { border-color: var(--muted); }
+.step.on { background: var(--accent); border-color: var(--accent); }
+.step.now { box-shadow: 0 0 0 2px var(--ink) inset; }
 .rename-panel .card { margin-bottom: 12px; }
 .renames { margin: 8px 0 0; padding-left: 18px; font-size: 14px; max-height: 260px; overflow: auto; }
 .renames li { overflow-wrap: anywhere; }
@@ -404,6 +413,116 @@ function problemBadge(sound) {
     "Fix"));
 }
 
+// ---- drum grid ------------------------------------------------------------------
+//
+// Sixteen steps (one bar of 16th notes) for a few sounds from the kit, played
+// together at the song's tempo, to hear how they sit before opening FL Studio.
+// Timing uses the Web Audio clock, not timers: every hit is scheduled a little
+// ahead at an exact time, so it stays in time even when the page is busy
+// (the "two clocks" pattern). The pattern is kept per kit in this browser.
+
+const GRID_ROWS = [["Kick", ["Kick"]], ["Snare", ["Snare", "Clap"]], ["Hat", ["Hat"]], ["808", ["808"]], ["Perc", ["Perc", "Clap", "Hat"]]];
+const GRID_STARTS = {Kick: [0, 8, 10], Snare: [4, 12], Hat: [0, 2, 4, 6, 8, 10, 12, 14], "808": [0, 10], Perc: []};
+let grid = null;  // {context, buffers, timer, step, next, pattern, rows, bpm}
+
+function gridPanel(panel, sounds) {
+  if (panel.querySelector(".grid")) {
+    stopGrid();
+    return panel.replaceChildren();
+  }
+  const storeKey = `kit.grid.${state.folder}`;
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(storeKey) || "{}") || {}; } catch (error) { saved = {}; }
+  const rows = GRID_ROWS.map(([label, kinds]) => {
+    const choices = sounds.filter((sound) => kinds.includes(sound.kind));
+    const kept = saved.rows && saved.rows[label];
+    return {label, choices, path: choices.some((sound) => sound.path === (kept && kept.path)) ? kept.path : (choices[0] || {}).path,
+      steps: kept && Array.isArray(kept.steps) && kept.steps.length === 16 ? kept.steps.map(Boolean)
+        : Array.from({length: 16}, (_, i) => GRID_STARTS[label].includes(i))};
+  }).filter((row) => row.choices.length);
+  const bpm = h("input", {type: "number", min: 40, max: 300, value: saved.bpm || targetBpm || 140, "aria-label": "Grid tempo",
+    style: "width: 60px"});
+  const save = () => {
+    const data = {bpm: Number(bpm.value) || 140, rows: Object.fromEntries(rows.map((row) => [row.label, {path: row.path, steps: row.steps}]))};
+    try { localStorage.setItem(storeKey, JSON.stringify(data)); } catch (error) { /* only a convenience */ }
+  };
+  bpm.addEventListener("change", save);
+  const table = h("div", {class: "grid", role: "grid", "aria-label": "Drum grid"}, rows.map((row) => {
+    const pick = h("select", {"aria-label": `${row.label} sound`, onchange: () => {
+      row.path = pick.value; save();
+      if (grid) loadGridSound(row);
+    }}, row.choices.map((sound) => h("option", {value: sound.path, selected: sound.path === row.path}, sound.path)));
+    const cells = row.steps.map((on, i) => {
+      const cell = h("button", {class: `step${on ? " on" : ""}${i % 4 === 0 ? " beat" : ""}`, "aria-pressed": String(on),
+        "aria-label": `${row.label} step ${i + 1}`, onclick: () => {
+          row.steps[i] = !row.steps[i];
+          cell.classList.toggle("on", row.steps[i]);
+          cell.setAttribute("aria-pressed", String(row.steps[i]));
+          save();
+        }});
+      return cell;
+    });
+    row.cells = cells;
+    return h("div", {class: "grid-row", role: "row"}, h("span", {class: "grid-label"}, row.label), pick, h("div", {class: "steps"}, cells));
+  }));
+  const play = h("button", {class: "primary", onclick: () => {
+    if (grid && grid.timer) { stopGrid(); play.textContent = "Play"; return; }
+    startGrid(rows, () => Number(bpm.value) || 140).then(() => { play.textContent = "Stop"; })
+      .catch((error) => toast(`Could not play: ${error.message}`, true));
+  }}, "Play");
+  const clear = h("button", {onclick: () => {
+    for (const row of rows) row.steps.forEach((_, i) => { row.steps[i] = false; row.cells[i].classList.remove("on"); row.cells[i].setAttribute("aria-pressed", "false"); });
+    save();
+  }}, "Clear");
+  panel.replaceChildren(h("div", {class: "card"}, h("div", {class: "row", style: "margin-top: 0; align-items: center"},
+    play, bpm, "BPM", clear, h("span", {class: "muted small"}, "Click steps to turn them on. Changes play on the next bar.")), table));
+}
+
+async function loadGridSound(row) {
+  if (!row.path || grid.buffers[row.path]) return;
+  const sound = row.choices.find((choice) => choice.path === row.path);
+  const response = await fetch(`/api/audio?${sound.source}&t=${TOKEN}`);
+  grid.buffers[row.path] = await grid.context.decodeAudioData(await response.arrayBuffer());
+}
+
+async function startGrid(rows, tempo) {
+  const Context = window.AudioContext || window.webkitAudioContext;
+  grid = {context: (grid && grid.context) || new Context(), buffers: (grid && grid.buffers) || {}, rows, step: 0, timer: null, played: 0};
+  await grid.context.resume();
+  await Promise.all(rows.map(loadGridSound));
+  grid.next = grid.context.currentTime + 0.05;
+  const AHEAD = 0.12;  // schedule this far ahead, checked every 25 ms
+  grid.timer = setInterval(() => {
+    if (!grid.rows[0].cells[0].isConnected) return stopGrid();  // the page was redrawn: the grid is gone
+    while (grid.next < grid.context.currentTime + AHEAD) {
+      const step = grid.step;
+      for (const row of grid.rows) {
+        const buffer = grid.buffers[row.path];
+        if (row.steps[step] && buffer) {
+          const source = grid.context.createBufferSource();
+          source.buffer = buffer;
+          source.connect(grid.context.destination);
+          source.start(grid.next);
+          grid.played++;
+        }
+      }
+      const at = grid.next;
+      setTimeout(() => {  // light the column as it plays
+        for (const row of grid.rows) row.cells.forEach((cell, i) => cell.classList.toggle("now", i === step));
+      }, Math.max(0, (at - grid.context.currentTime) * 1000));
+      grid.next += 60 / tempo() / 4;  // a 16th note
+      grid.step = (step + 1) % 16;
+    }
+  }, 25);
+}
+
+function stopGrid() {
+  if (!grid || !grid.timer) return;
+  clearInterval(grid.timer);
+  grid.timer = null;
+  for (const row of grid.rows) row.cells.forEach((cell) => cell.classList.remove("now"));
+}
+
 // Show the new names first; nothing is renamed until "Rename" is clicked.
 async function renamePanel(panel, button) {
   if (panel.childElementCount) return panel.replaceChildren();
@@ -497,6 +616,10 @@ function soundSection(title, sounds, live = false) {
       }}, "Build pack"));
   }
   const panel = h("div", {class: "rename-panel"});
+  if (live && sounds.some((sound) => ["Kick", "808", "Snare", "Clap", "Hat", "Perc"].includes(sound.kind))) {
+    tools.prepend(h("button", {class: "only", title: "Sketch a beat: pick sounds from this kit, tap 16 steps, hear them at the song's tempo",
+      onclick: () => gridPanel(panel, sounds)}, "Drum grid"));
+  }
   const unnamed = live ? sounds.filter((sound) => sound.unnamed).length : 0;
   if (unnamed) {
     tools.prepend(h("button", {class: "only", title: "Name sounds called things like \"Sample 0042\" after what Kit heard: kind, tempo and key, or note",
