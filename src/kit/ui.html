@@ -470,12 +470,32 @@ function gridPanel(panel, sounds) {
     startGrid(rows, () => Number(bpm.value) || 140).then(() => { play.textContent = "Stop"; })
       .catch((error) => toast(`Could not play: ${error.message}`, true));
   }}, "Play");
+  const bars = h("select", {"aria-label": "Bars to bounce"}, [1, 2, 4].map((n) => h("option", {value: n}, `${n} bar${n > 1 ? "s" : ""}`)));
+  const bounce = h("button", {title: "Save the pattern as a WAV loop in the kit's Sketches folder, ready to drag into FL Studio",
+    onclick: async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        const tempoNow = Number(bpm.value) || 140;
+        const wav = await bounceGrid(rows, tempoNow, Number(bars.value));
+        const name = `Sketch ${Math.round(tempoNow)}bpm`;
+        const response = await fetch(`/api/bounce?name=${encodeURIComponent(name)}`,
+          {method: "POST", headers: {"X-Kit-Token": TOKEN, "Content-Type": "audio/wav"}, body: wav});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "Something went wrong");
+        toast(data.message);
+      } catch (error) {
+        toast(`Could not bounce: ${error.message}`, true);
+      } finally {
+        button.disabled = false;
+      }
+    }}, "Bounce");
   const clear = h("button", {onclick: () => {
     for (const row of rows) row.steps.forEach((_, i) => { row.steps[i] = false; row.cells[i].classList.remove("on"); row.cells[i].setAttribute("aria-pressed", "false"); });
     save();
   }}, "Clear");
   panel.replaceChildren(h("div", {class: "card"}, h("div", {class: "row", style: "margin-top: 0; align-items: center"},
-    play, bpm, "BPM", clear, h("span", {class: "muted small"}, "Click steps to turn them on. Changes play on the next bar.")), table));
+    play, bpm, "BPM", bounce, bars, clear, h("span", {class: "muted small"}, "Click steps to turn them on. Changes play on the next bar.")), table));
 }
 
 async function loadGridSound(row) {
@@ -514,6 +534,61 @@ async function startGrid(rows, tempo) {
       grid.step = (step + 1) % 16;
     }
   }, 25);
+}
+
+// Render the pattern faster than real time (an OfflineAudioContext), as a
+// 16-bit stereo WAV loop exactly `bars` long. Hits still ringing at the end are
+// folded back onto the start, the way they would sound when the loop repeats,
+// so it loops without a gap or a click.
+async function bounceGrid(rows, tempo, bars) {
+  const rate = 44100;
+  const sixteenth = 60 / tempo / 4;
+  const loop = Math.round(16 * bars * sixteenth * rate);
+  const tail = rate * 3;
+  const decoder = new OfflineAudioContext(2, 1, rate);
+  const buffers = {};
+  for (const row of rows) {
+    if (!row.path || buffers[row.path]) continue;
+    const sound = row.choices.find((choice) => choice.path === row.path);
+    const response = await fetch(`/api/audio?${sound.source}&t=${TOKEN}`);
+    buffers[row.path] = await decoder.decodeAudioData(await response.arrayBuffer());
+  }
+  const context = new OfflineAudioContext(2, loop + tail, rate);
+  for (let bar = 0; bar < bars; bar++) {
+    for (const row of rows) {
+      row.steps.forEach((on, step) => {
+        if (!on || !buffers[row.path]) return;
+        const source = context.createBufferSource();
+        source.buffer = buffers[row.path];
+        source.connect(context.destination);
+        source.start((bar * 16 + step) * sixteenth);
+      });
+    }
+  }
+  const rendered = await context.startRendering();
+  const channels = [0, 1].map((c) => {
+    const all = rendered.getChannelData(c);
+    const out = new Float32Array(loop);
+    for (let i = 0; i < all.length; i++) out[i % loop] += all[i];
+    return out;
+  });
+  // Keep the loudest sample at -1 dBFS if hits added up past full scale.
+  let peak = 0;
+  for (const channel of channels) for (const x of channel) peak = Math.max(peak, Math.abs(x));
+  const gain = peak > 0.891 ? 0.891 / peak : 1;
+  const view = new DataView(new ArrayBuffer(44 + loop * 4));
+  const text = (at, word) => [...word].forEach((ch, i) => view.setUint8(at + i, ch.charCodeAt(0)));
+  text(0, "RIFF"); view.setUint32(4, 36 + loop * 4, true); text(8, "WAVE"); text(12, "fmt ");
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 2, true);
+  view.setUint32(24, rate, true); view.setUint32(28, rate * 4, true); view.setUint16(32, 4, true); view.setUint16(34, 16, true);
+  text(36, "data"); view.setUint32(40, loop * 4, true);
+  for (let i = 0; i < loop; i++) {
+    for (let c = 0; c < 2; c++) {
+      const x = Math.max(-1, Math.min(1, channels[c][i] * gain));
+      view.setInt16(44 + (i * 2 + c) * 2, Math.round(x * 32767), true);
+    }
+  }
+  return view.buffer;
 }
 
 function stopGrid() {

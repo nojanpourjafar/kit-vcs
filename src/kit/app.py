@@ -36,6 +36,7 @@ from .repo import DIR, KitError, Repo, _default_author, clean_name
 PAGE = Path(__file__).with_name("ui.html")
 MAX_RECENT = 12
 HEARD_LIMIT = 30 * 48000 * 4  # 30 seconds of 32-bit samples, at up to 48 kHz
+BOUNCE_LIMIT = 60 * 48000 * 2 * 2 + 1024  # a bounced sketch: up to a minute of 16-bit stereo, as WAV
 
 
 def config_dir() -> Path:
@@ -359,6 +360,31 @@ class App:
                            for place in group.places],
             } for group in groups],
         }
+
+    def bounce(self, name: str, data: bytes) -> dict:
+        """Save a bounced sketch as "Sketches/<name>.wav" in the open kit, never over another file."""
+        from .wavfile import open_wav
+
+        repo = self.repo()
+        if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+            raise KitError("that is not a WAV file")
+        stem = "".join(ch for ch in name if ch not in '\\/:*?"<>|').strip(" .") or "Sketch"
+        folder = repo.folder / "Sketches"
+        folder.mkdir(exist_ok=True)
+        out, number = folder / f"{stem[:80]}.wav", 2
+        while out.exists():
+            out, number = folder / f"{stem[:80]} {number}.wav", number + 1
+        tmp = out.with_name(out.name + ".tmp")
+        tmp.write_bytes(data)
+        try:
+            with open_wav(tmp) as wav:  # it must really read as a WAV file
+                wav.readframes(1)
+        except Exception:
+            tmp.unlink()
+            raise KitError("that WAV file cannot be read") from None
+        tmp.replace(out)
+        return {"message": f"Saved Sketches/{out.name}. Drag it into FL Studio; save a version to keep it.",
+                "path": out.relative_to(repo.folder).as_posix()}
 
     def rename_plan(self) -> list[dict]:
         """New names for the sounds whose names say nothing, from what Kit heard. Nothing is renamed here."""
@@ -912,12 +938,23 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": "forbidden"})
         if url.path == "/api/heard":
             return self._heard(url)
+        if url.path == "/api/bounce":
+            return self._bounce(url)
         try:
             length = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(length) or b"{}")
         except ValueError:
             return self._json(400, {"error": "bad request"})
         self._run(lambda: self.app.act(url.path[len("/api/"):], body))
+
+    def _bounce(self, url) -> None:
+        """A sketch from the drum grid, rendered by the page as a WAV file: saved in the kit."""
+        query = {key: values[0] for key, values in parse_qs(url.query).items()}
+        length = int(self.headers.get("Content-Length") or 0)
+        if not 44 < length <= BOUNCE_LIMIT:
+            return self._json(400, {"error": "send a WAV file of up to a minute"})
+        data = self.rfile.read(length)
+        self._run(lambda: self.app.bounce(query.get("name", ""), data))
 
     def _heard(self, url) -> None:
         """Decoded samples from the page: 32-bit floats, raw, not JSON (a few MB as JSON)."""
